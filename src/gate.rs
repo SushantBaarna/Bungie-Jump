@@ -51,7 +51,6 @@ const EXECUTABLE_EXTS: &[&str] = &[
 ];
 
 const SENSITIVE_PATHS: &[&str] = &[
-    "buadive-computer/config.json",
     "bungiejumprust/",
     "/.ssh/",
     "/.aws/",
@@ -153,7 +152,7 @@ fn find_target_node<'a>(args: &Value, snap: Option<&'a UiSnapshot>) -> Option<&'
 }
 
 /// Resolves the REAL target control under `id`, `name`, `(x,y)`, or `#N` and returns
-/// `Some(label)` whenever explicit human confirmation is required (modeled on BUADive `consent.rs`).
+/// `Some(label)` whenever explicit human confirmation is required.
 pub fn approval_label(
     tool: &str,
     args: &Value,
@@ -204,6 +203,9 @@ pub fn approval_label(
         }
 
         "type_text" => {
+            if args["dictated"]==true{
+                return Some(format!("Type into the selected window: {}",args["text"].as_str().unwrap_or("")));
+            }
             let enters = args["press_enter"] == true
                 || args["pressEnter"] == true
                 || args["text"].as_str().is_some_and(|t| t.contains('\n'));
@@ -285,7 +287,7 @@ pub enum GateVerdict {
     HoldNoRetry { label: String },
 }
 
-/// Single Desktop Execution Gate (modeled on BUADive `gate.rs`).
+/// Single Desktop Execution Gate.
 #[derive(Debug, Default)]
 pub struct ExecutionGate {
     plan_revision: u64,
@@ -293,6 +295,25 @@ pub struct ExecutionGate {
     nav_dirty: bool,
     executed_keys: HashSet<ActionKey>,
     attempted_consequential: HashSet<String>,
+    uncertain_actions: HashSet<String>,
+}
+
+fn action_fingerprint(run_id: u64, tool: &str, args: &Value) -> String {
+    let target = args["id"]
+        .as_str()
+        .or_else(|| args["name"].as_str())
+        .map(str::to_owned)
+        .or_else(|| args["number"].as_u64().map(|n| format!("#{n}")))
+        .or_else(|| {
+            args["x"]
+                .as_i64()
+                .zip(args["y"].as_i64())
+                .map(|(x, y)| format!("@{x},{y}"))
+        })
+        .or_else(|| args["text"].as_str().map(|t| t.chars().take(48).collect()))
+        .or_else(|| args["keys"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    format!("{run_id}:{tool}:{target}")
 }
 
 impl ExecutionGate {
@@ -314,6 +335,13 @@ impl ExecutionGate {
     pub fn on_cancel(&mut self) {
         self.nav_dirty = false;
         self.plan_revision += 1;
+    }
+
+    /// Marks an already-dispatched action whose visual/UIA outcome was uncertain so
+    /// recovery never automatically resubmits the same mutation.
+    pub fn mark_uncertain(&mut self, run_id: u64, tool: &str, args: &Value) {
+        self.uncertain_actions
+            .insert(action_fingerprint(run_id, tool, args));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -361,6 +389,17 @@ impl ExecutionGate {
             .is_some_and(|s| !s.trim().is_empty());
         if uses_eid && (self.nav_dirty || action_dom_gen < self.dom_generation) {
             return GateVerdict::HoldNavigationBarrier;
+        }
+        if matches!(
+            tool,
+            "click" | "click_number" | "toggle" | "select" | "type_text" | "hotkey" | "key"
+        ) {
+            let fp = action_fingerprint(key.run_id, tool, args);
+            if self.uncertain_actions.contains(&fp) && !consequential_authorized {
+                return GateVerdict::HoldNoRetry {
+                    label: format!("Uncertain prior {tool} — will not resubmit automatically"),
+                };
+            }
         }
         if let Some(label) = approval_label(tool, args, snap, som_label) {
             let sig = format!("{}:{tool}:{label}", key.run_id);
@@ -481,6 +520,7 @@ mod tests {
     fn gate_fences_duplicates_consent_and_navigation() {
         let mut gate = ExecutionGate::default();
         let snap = UiSnapshot {
+            truncated: false,
             window: WindowInfo {
                 hwnd: 42,
                 title: "Account".into(),
@@ -535,5 +575,17 @@ mod tests {
         ));
         assert!(approval_label("open_app", &json!({"app":"powershell.exe"}), None, None).is_some());
         assert!(approval_label("open_path", &json!({"path":"C:\\proj\\.env"}), None, None).is_some());
+
+        // Uncertain prior action cannot be auto-resubmitted without explicit authorization
+        gate.mark_uncertain(1, "click", &json!({"id":"e1"}));
+        let k4 = ActionKey { run_id: 1, plan_revision: 2, seq: 1 };
+        assert!(matches!(
+            gate.check_and_commit(k4.clone(), 0, 0, 1, 1, 0, "click", &json!({"id":"e1"}), 42, 42, "Account", "Account", Some(&snap), None, false),
+            GateVerdict::HoldNoRetry { .. }
+        ));
+        assert_eq!(
+            gate.check_and_commit(k4, 0, 0, 1, 1, 0, "click", &json!({"id":"e1"}), 42, 42, "Account", "Account", Some(&snap), None, true),
+            GateVerdict::Allow
+        );
     }
 }

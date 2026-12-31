@@ -1,5 +1,5 @@
-// C ABI declarations adapted from AliSharjeell/BUADive crates/buadive-voice/src/ffi.rs.
-// Copyright (c) 2026 Ali Sharjeel. See BUADive-LICENSE.txt.
+// C ABI bindings for handy-computer/transcribe.cpp (MIT License, Copyright (c) 2026 The transcribe.cpp authors).
+// Header reference: https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/include/transcribe.h
 use anyhow::{ensure, Context, Result};
 use libloading::os::windows::Library;
 use std::{
@@ -56,18 +56,18 @@ type FnRun =
     unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const TranscribeRunParams) -> c_int;
 type FnFullText = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
-pub fn pack() -> PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    base.join("AppData/Local/BUADive-Computer/voice-0.6")
+pub fn runtime_dir() -> PathBuf {
+    crate::speech::models().join("voice-runtime")
 }
-const MODEL: &str = "cohere-transcribe-2.0-nano-Q4_K_M.gguf";
+pub fn runtime() -> bool {
+    runtime_dir().join("transcribe.dll").is_file()
+}
 pub fn installed() -> bool {
-    pack().join(MODEL).is_file() && pack().join("transcribe.dll").is_file()
+    runtime() && crate::packs::PACKS[0].path().is_some()
 }
 
 pub struct Cohere {
+    pub model: &'static crate::packs::Pack,
     _dll: Library,
     handle: *mut c_void,
     close: FnClose,
@@ -81,10 +81,14 @@ impl Drop for Cohere {
     }
 }
 impl Cohere {
-    pub fn open() -> Result<Self> {
-        let folder = pack().canonicalize()?;
-        let model = CString::new(pack().join(MODEL).to_string_lossy().as_bytes())?;
-        let dir = CString::new(pack().to_string_lossy().as_bytes())?;
+    pub fn open(spec: &'static crate::packs::Pack) -> Result<Self> {
+        let dir_path = runtime_dir();
+        let folder = dir_path.canonicalize()?;
+        let path = spec
+            .path()
+            .context("Missing model. Download it in Voice & Safety.")?;
+        let model = CString::new(path.to_string_lossy().as_bytes())?;
+        let dir = CString::new(dir_path.to_string_lossy().as_bytes())?;
         unsafe {
             // Search only the DLL folder and System32 for native dependencies.
             let dll = Library::load_with_flags(folder.join("transcribe.dll"), 0x100 | 0x800)?;
@@ -127,9 +131,10 @@ impl Cohere {
             let rc = open(model.as_ptr(), &params, &cfg, &mut handle);
             ensure!(
                 rc == 0 && !handle.is_null(),
-                "Cohere model load failed ({rc})"
+                "Voice model load failed ({rc})"
             );
             Ok(Self {
+                model: spec,
                 _dll: dll,
                 handle,
                 close,
@@ -143,13 +148,19 @@ impl Cohere {
         unsafe {
             let mut cfg = std::mem::zeroed();
             (self.init)(&mut cfg);
+            cfg.language = match self.model.id {
+                "WhisperUrdu" => c"ur".as_ptr(),
+                "WhisperTurkish" => c"tr".as_ptr(),
+                "WhisperBengali" => c"bn".as_ptr(),
+                _ => std::ptr::null(),
+            };
             let rc = (self.run)(
                 self.handle,
                 samples.as_ptr(),
                 samples.len().try_into()?,
                 &cfg,
             );
-            ensure!(rc == 0, "Cohere transcription failed ({rc})");
+            ensure!(rc == 0, "Voice transcription failed ({rc})");
             let ptr = (self.text)(self.handle);
             let ptr = std::ptr::NonNull::new(ptr.cast_mut()).context("No text returned")?;
             Ok(CStr::from_ptr(ptr.as_ptr())

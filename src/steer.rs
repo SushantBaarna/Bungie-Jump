@@ -138,7 +138,6 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         "uh" | "um"
             | "erm"
             | "hey bungie"
-            | "hey dive"
             | "bungie"
             | "can you"
             | "could you"
@@ -193,7 +192,7 @@ fn words_eq(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| norm_word(x) == norm_word(y))
 }
 
-/// Incremental ~3-word mid-flight steerer (modeled on BUADive's `IncrementalWordSteerer`).
+/// Incremental ~3-word mid-flight steerer.
 /// Emits partial steering updates every `stride` (~3) words, immediately fires Stop/Hold/PrepareSession,
 /// detects mid-sentence destination changes (`target_revised`), and emits `UtteranceEnd` cleanly.
 #[derive(Debug, Clone)]
@@ -304,7 +303,6 @@ impl IncrementalWordSteerer {
         // Hold incomplete lead-ins like "Can you open" for a destination
         let stripped = lower
             .trim_start_matches("hey bungie ")
-            .trim_start_matches("hey dive ")
             .trim_start_matches("can you ")
             .trim_start_matches("could you ")
             .trim_start_matches("please ")

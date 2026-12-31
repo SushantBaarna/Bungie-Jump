@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$NoLaunch, [switch]$CheckOnly, [switch]$RefreshModels, [switch]$StartIfCurrent)
+param([switch]$NoLaunch, [switch]$CheckOnly, [switch]$RefreshModels, [switch]$StartIfCurrent, [switch]$InstallVoiceRuntime)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
@@ -10,6 +10,9 @@ $base = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models'
 $files = @('preprocess.onnx','encode.int8.onnx','uncached_decode.int8.onnx','cached_decode.int8.onnx','tokens.txt','test_wavs\0.wav')
 $asr = Join-Path $env:BUNGIE_MODELS $pack
 $vad = Join-Path $env:BUNGIE_MODELS 'silero_vad.onnx'
+$voiceRuntimeDir = Join-Path $env:BUNGIE_MODELS 'voice-runtime'
+$voiceRuntimeUrl = 'https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz'
+$voiceRuntimeHash = 'D30604227513B5B6545544940806379B5D4E2349EFD47265D4DB6611CDAB453F'
 $exe = Join-Path $env:CARGO_TARGET_DIR 'release\bungie-jump.exe'
 $localBuild = Join-Path $PSScriptRoot 'release\bungie-jump.exe'
 $localMarker = Join-Path $PSScriptRoot 'release\verified.txt'
@@ -35,13 +38,53 @@ if ($CheckOnly) {
         Moonshine = Test-ModelPack $asr
         Silero = Test-Path -LiteralPath $vad
         Application = (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $localBuild)
-        Cohere = Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'AppData\Local\BUADive-Computer\voice-0.6\cohere-transcribe-2.0-nano-Q4_K_M.gguf')
+        VoiceRuntime = Test-Path -LiteralPath (Join-Path $voiceRuntimeDir 'transcribe.dll')
+        Cohere = Test-Path -LiteralPath (Join-Path $env:BUNGIE_MODELS 'voice\cohere-transcribe-2.0-nano-Q4_K_M.gguf')
     } | Format-List
     return
 }
+if ($InstallVoiceRuntime) {
+    [void](New-Item -ItemType Directory -Path $voiceRuntimeDir -Force)
+    $cache = Join-Path $env:LOCALAPPDATA 'BungieJumpRust\downloads'
+    [void](New-Item -ItemType Directory -Path $cache -Force)
+    $rtArchive = Join-Path $cache 'transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz'
+    if ($RefreshModels -or !(Test-Path -LiteralPath $rtArchive)) {
+        Write-Host 'Downloading transcribe.cpp v0.6.0 Windows CPU/Vulkan runtime...'
+        & curl.exe --proto '=https' --proto-redir '=https' --retry 2 --location --fail --output "$rtArchive.part" $voiceRuntimeUrl
+        if ($LASTEXITCODE -ne 0) {throw 'Cannot download transcribe.cpp runtime. Check GitHub access and retry.'}
+        Move-Item -LiteralPath "$rtArchive.part" -Destination $rtArchive -Force
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $rtArchive).Hash -ne $voiceRuntimeHash) {
+        Remove-Item -LiteralPath $rtArchive -Force -ErrorAction SilentlyContinue
+        throw 'transcribe.cpp runtime archive SHA-256 verification failed.'
+    }
+    $rtEntries = & tar.exe -tzf $rtArchive
+    if ($LASTEXITCODE -ne 0) {throw 'Voice runtime archive is invalid.'}
+    if ($rtEntries | Where-Object { $_ -match '(^|/)\.\.(/|$)|^/|\\|:' }) {throw 'Unexpected voice runtime archive contents.'}
+    $rtTmp = Join-Path $voiceRuntimeDir ('.extract-' + $PID)
+    [void](New-Item -ItemType Directory -Path $rtTmp -Force)
+    try {
+        & tar.exe -xzf $rtArchive -C $rtTmp
+        if ($LASTEXITCODE -ne 0) {throw 'Failed to extract transcribe.cpp runtime archive.'}
+        Get-ChildItem -LiteralPath $rtTmp -Filter '*.dll' -File -Recurse | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $voiceRuntimeDir $_.Name) -Force
+        }
+    } finally {
+        Remove-Item -LiteralPath $rtTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (!(Test-Path -LiteralPath (Join-Path $voiceRuntimeDir 'transcribe.dll'))) {
+        throw 'transcribe.dll was not found in the extracted runtime archive.'
+    }
+    Write-Host "Installed transcribe.cpp runtime into $voiceRuntimeDir"
+    if ($NoLaunch) { return }
+}
 if (![Environment]::Is64BitOperatingSystem) {throw '64-bit Windows is required'}
 $inputs = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.rs' -File | Sort-Object Name)
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'assets')) {
+    $inputs += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'assets') -File | Sort-Object Name)
+}
 $inputs += @(Get-Item -LiteralPath 'Cargo.toml','setup.ps1')
+if (Test-Path -LiteralPath 'build.rs') { $inputs += Get-Item -LiteralPath 'build.rs' }
 if (Test-Path -LiteralPath 'Cargo.lock') { $inputs += Get-Item -LiteralPath 'Cargo.lock' }
 $fingerprint = (($inputs | Get-FileHash -Algorithm SHA256).Hash -join ':')
 if ($StartIfCurrent -and !$RefreshModels -and !$NoLaunch -and (Test-Path -LiteralPath $localBuild) -and

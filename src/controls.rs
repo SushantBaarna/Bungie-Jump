@@ -3,8 +3,11 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{mpsc, OnceLock},
-    time::Instant,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::{BOOL, HWND, LPARAM, POINT, RECT},
@@ -117,7 +120,16 @@ impl UiNode {
         !self.actions.is_empty()
             || matches!(
                 self.role.as_str(),
-                "btn" | "edit" | "link" | "chk" | "rad" | "tab" | "menu" | "item" | "combo" | "slider"
+                "btn"
+                    | "edit"
+                    | "link"
+                    | "chk"
+                    | "rad"
+                    | "tab"
+                    | "menu"
+                    | "item"
+                    | "combo"
+                    | "slider"
             )
     }
 
@@ -128,6 +140,7 @@ impl UiNode {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot {
+    pub truncated: bool,
     pub window: WindowInfo,
     pub nodes: Vec<UiNode>,
     pub tabs: Vec<BrowserTab>,
@@ -135,7 +148,7 @@ pub struct UiSnapshot {
 }
 
 impl UiSnapshot {
-    /// Compact ~180-token DOM prompt modeled directly on `buadive-uia`.
+    /// Compact ~180-token DOM prompt.
     pub fn to_compact_prompt(&self, max_nodes: usize) -> String {
         let w = &self.window;
         let mut out = format!(
@@ -267,7 +280,11 @@ pub fn verify_live_target(
     let live_n = live_name.trim();
     if !exp_n.is_empty() && !live_n.eq_ignore_ascii_case(exp_n) {
         let destructive = crate::gate::is_consequential_label(live_n);
-        let suffix = if destructive { " (destructive label!)" } else { "" };
+        let suffix = if destructive {
+            " (destructive label!)"
+        } else {
+            ""
+        };
         return TargetVerification::StaleTarget {
             reason: format!("target label changed from '{exp_n}' to '{live_n}'{suffix}"),
         };
@@ -296,6 +313,15 @@ pub struct UiaActionResult {
 
 #[allow(dead_code)]
 enum UiaCmd {
+    ContextLabels {
+        hwnd: isize,
+        reply: mpsc::Sender<Result<UiSnapshot>>,
+    },
+    TypingFocus {
+        begin: bool,
+        id: Option<String>,
+        reply: mpsc::Sender<Result<(i32, i32)>>,
+    },
     Snapshot {
         hwnd: Option<isize>,
         max_nodes: usize,
@@ -341,8 +367,7 @@ enum UiaCmd {
     },
 }
 
-/// Persistent thread-safe handle to a dedicated STA Windows UI Automation worker thread
-/// (modeled directly on `buadive-uia::UiaEngine`).
+/// Persistent thread-safe handle to a dedicated STA Windows UI Automation worker thread.
 #[derive(Clone)]
 pub struct UiaEngine {
     tx: mpsc::Sender<UiaCmd>,
@@ -379,8 +404,58 @@ impl UiaEngine {
                     };
                 let mut cache: HashMap<String, IUIAutomationElement> = HashMap::new();
 
+                let mut typing: Option<IUIAutomationElement> = None;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        UiaCmd::TypingFocus { begin, id, reply } => {
+                            let result = (|| -> Result<(i32, i32)> {
+                                let el = api.GetFocusedElement()?;
+                                ensure!(
+                                    !el.CurrentIsPassword()?.as_bool()
+                                        && el.CurrentIsEnabled()?.as_bool()
+                                        && el.CurrentHasKeyboardFocus()?.as_bool(),
+                                    "Cannot type into this field"
+                                );
+                                let role = el.CurrentControlType()?;
+                                ensure!(
+                                    role == UIA_EditControlTypeId
+                                        || role == UIA_DocumentControlTypeId,
+                                    "Focus an editable text field first"
+                                );
+                                if begin {
+                                    if let Some(id) = id {
+                                        let expected = cache
+                                            .get(&id)
+                                            .context("Text field is no longer available")?;
+                                        ensure!(
+                                            api.CompareElements(expected, &el)?.as_bool(),
+                                            "Different text field received focus"
+                                        );
+                                    }
+                                    typing = Some(el.clone());
+                                } else {
+                                    ensure!(
+                                        api.CompareElements(
+                                            typing.as_ref().context("No typing target")?,
+                                            &el
+                                        )?
+                                        .as_bool(),
+                                        "Text focus changed"
+                                    );
+                                }
+                                elem_center(&el).context("Text field has no visible position")
+                            })();
+                            let _ = reply.send(result);
+                        }
+                        UiaCmd::ContextLabels { hwnd, reply } => {
+                            // Keep the live action cache intact while correcting an interruption.
+                            let _ = reply.send(take_snapshot(
+                                &api,
+                                &mut HashMap::new(),
+                                Some(hwnd),
+                                90,
+                            ));
+                        }
                         UiaCmd::Snapshot {
                             hwnd,
                             max_nodes,
@@ -428,11 +503,30 @@ impl UiaEngine {
                 }
             })?;
 
-        ready_rx.recv().context("UIA worker terminated during init")??;
+        ready_rx
+            .recv()
+            .context("UIA worker terminated during init")??;
         Ok(Self { tx })
     }
 
+    pub fn context_labels(&self, hwnd: isize) -> Result<mpsc::Receiver<Result<UiSnapshot>>> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(UiaCmd::ContextLabels { hwnd, reply })
+            .map_err(|_| anyhow!("UIA worker stopped"))?;
+        Ok(rx)
+    }
     pub fn snapshot(&self, hwnd: Option<isize>, max_nodes: usize) -> Result<UiSnapshot> {
+        self.snapshot_async(hwnd, max_nodes)?
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .context("UIA snapshot timed out")?
+    }
+
+    pub fn snapshot_async(
+        &self,
+        hwnd: Option<isize>,
+        max_nodes: usize,
+    ) -> Result<mpsc::Receiver<Result<UiSnapshot>>> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(UiaCmd::Snapshot {
@@ -441,7 +535,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        rx.recv().context("UIA snapshot cancelled")?
+        Ok(rx)
     }
 
     pub fn verify_target(
@@ -475,6 +569,18 @@ impl UiaEngine {
         rx.recv().context("UIA invoke cancelled")?
     }
 
+    pub fn typing_focus(&self, begin: bool, id: Option<&str>) -> Result<(i32, i32)> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(UiaCmd::TypingFocus {
+                begin,
+                id: id.map(str::to_owned),
+                reply,
+            })
+            .map_err(|_| anyhow!("UIA worker stopped"))?;
+        rx.recv_timeout(std::time::Duration::from_millis(450))
+            .context("Could not verify keyboard focus")?
+    }
     pub fn set_value(&self, id: &str, value: &str) -> Result<UiaActionResult> {
         let (tx, rx) = mpsc::channel();
         self.tx
@@ -704,14 +810,18 @@ unsafe fn take_snapshot(
     cache.clear();
     let mut nodes = Vec::new();
     let mut tabs = Vec::new();
+    let mut truncated = false;
 
     if hwnd.0 != 0 {
         if let Ok(root) = api.ElementFromHandle(hwnd) {
             if let Ok(cond) = api.CreateTrueCondition() {
                 if let Ok(all) = root.FindAll(TreeScope_Descendants, &cond) {
-                    let count = all.Length().unwrap_or(0).min(900);
+                    let total = all.Length().unwrap_or(0);
+                    truncated = total > 900;
+                    let count = total.min(900);
                     for i in 0..count {
                         if nodes.len() >= max_nodes {
+                            truncated = true;
                             break;
                         }
                         let Ok(el) = all.GetElement(i) else { continue };
@@ -740,7 +850,12 @@ unsafe fn take_snapshot(
                             .CurrentName()
                             .map(|b| !b.to_string().trim().is_empty())
                             .unwrap_or(false);
-                        if !is_interactive && !(role == "text" && has_name && nodes.len() + 12 < max_nodes) {
+                        if !is_interactive
+                            && !(role == "text" && has_name && nodes.len() + 12 < max_nodes)
+                        {
+                            if role == "text" && has_name {
+                                truncated = true;
+                            }
                             continue;
                         }
                         let eid = format!("e{}", nodes.len() + 1);
@@ -762,6 +877,7 @@ unsafe fn take_snapshot(
     }
 
     Ok(UiSnapshot {
+        truncated,
         window,
         nodes,
         tabs,
@@ -825,7 +941,9 @@ unsafe fn invoke_cached(
     cache: &HashMap<String, IUIAutomationElement>,
     id: &str,
 ) -> Result<UiaActionResult> {
-    let el = cache.get(id).with_context(|| format!("Element {id} not cached"))?;
+    let el = cache
+        .get(id)
+        .with_context(|| format!("Element {id} not cached"))?;
     let center = elem_center(el);
     if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
         inv.Invoke()?;
@@ -865,7 +983,9 @@ unsafe fn set_value_cached(
     id: &str,
     value: &str,
 ) -> Result<UiaActionResult> {
-    let el = cache.get(id).with_context(|| format!("Element {id} not cached"))?;
+    let el = cache
+        .get(id)
+        .with_context(|| format!("Element {id} not cached"))?;
     let center = elem_center(el);
     if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
         bail!("Refusing to write to protected password field {id}");
@@ -891,7 +1011,9 @@ unsafe fn toggle_cached(
     cache: &HashMap<String, IUIAutomationElement>,
     id: &str,
 ) -> Result<UiaActionResult> {
-    let el = cache.get(id).with_context(|| format!("Element {id} not cached"))?;
+    let el = cache
+        .get(id)
+        .with_context(|| format!("Element {id} not cached"))?;
     let center = elem_center(el);
     if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
         tp.Toggle()?;
@@ -916,7 +1038,9 @@ unsafe fn select_cached(
     cache: &HashMap<String, IUIAutomationElement>,
     id: &str,
 ) -> Result<UiaActionResult> {
-    let el = cache.get(id).with_context(|| format!("Element {id} not cached"))?;
+    let el = cache
+        .get(id)
+        .with_context(|| format!("Element {id} not cached"))?;
     let center = elem_center(el);
     if let Ok(sp) =
         el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -940,7 +1064,9 @@ unsafe fn expand_cached(
     id: &str,
     expand: bool,
 ) -> Result<UiaActionResult> {
-    let el = cache.get(id).with_context(|| format!("Element {id} not cached"))?;
+    let el = cache
+        .get(id)
+        .with_context(|| format!("Element {id} not cached"))?;
     let center = elem_center(el);
     if let Ok(ep) =
         el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
@@ -967,7 +1093,9 @@ unsafe fn focus_cached(
     cache: &HashMap<String, IUIAutomationElement>,
     id: &str,
 ) -> Result<UiaActionResult> {
-    let el = cache.get(id).with_context(|| format!("Element {id} not cached"))?;
+    let el = cache
+        .get(id)
+        .with_context(|| format!("Element {id} not cached"))?;
     let center = elem_center(el);
     el.SetFocus()?;
     Ok(UiaActionResult {
@@ -1130,6 +1258,7 @@ pub fn switch_to(query: &str) -> Result<String> {
     Ok(win.title)
 }
 
+#[cfg(test)]
 pub fn navigational(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -1152,7 +1281,12 @@ impl Drop for Com {
     }
 }
 
-pub fn interact(id: isize, verb: &str, query: &str) -> Result<String> {
+pub fn interact(
+    id: isize,
+    verb: &str,
+    query: &str,
+    secondary: Option<&crate::desktop::Target>,
+) -> Result<String> {
     let snap = UiaEngine::global().snapshot(Some(id), if verb == "inspect" { 75 } else { 40 })?;
     if matches!(verb, "list" | "inspect") {
         if snap.nodes.is_empty() {
@@ -1194,10 +1328,88 @@ pub fn interact(id: isize, verb: &str, query: &str) -> Result<String> {
         let r = UiaEngine::global().invoke(&node.id)?;
         if !r.used_pattern {
             let (cx, cy) = r.center.unwrap_or_else(|| node.center());
-            crate::desktop::mouse_click(cx, cy, false, false);
+            if let Some(t) = secondary {
+                crate::pointer::click(t, cx, cy, false, false)?;
+            } else {
+                crate::desktop::mouse_click(cx, cy, false, false);
+            }
         }
     }
     Ok(format!("Selected {}", node.name))
+}
+
+struct DesktopObserverState {
+    window_gen: AtomicU64,
+    focus_gen: AtomicU64,
+}
+
+/// Lightweight reactive desktop observer tracking foreground window, title mutations,
+/// and focused child-control changes via Win32 user32 calls (no COM reentrancy).
+fn desktop_observer() -> &'static DesktopObserverState {
+    static OBS: OnceLock<DesktopObserverState> = OnceLock::new();
+    OBS.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("bungie-desktop-observer".into())
+            .spawn(|| unsafe {
+                let mut last_hwnd = 0isize;
+                let mut last_title = String::new();
+                let mut last_focus = 0isize;
+                loop {
+                    let fg = GetForegroundWindow();
+                    let hwnd = fg.0;
+                    let mut buf = [0u16; 256];
+                    let n = if hwnd != 0 {
+                        GetWindowTextW(fg, &mut buf) as usize
+                    } else {
+                        0
+                    };
+                    let title = if n > 0 {
+                        String::from_utf16_lossy(&buf[..n])
+                    } else {
+                        String::new()
+                    };
+
+                    let mut focus = 0isize;
+                    if hwnd != 0 {
+                        let tid = GetWindowThreadProcessId(fg, None);
+                        let mut gti = GUITHREADINFO {
+                            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetGUIThreadInfo(tid, &mut gti).is_ok() {
+                            focus = gti.hwndFocus.0;
+                        }
+                    }
+
+                    if let Some(obs) = OBS.get() {
+                        if hwnd != last_hwnd || title != last_title {
+                            last_hwnd = hwnd;
+                            last_title = title;
+                            obs.window_gen.fetch_add(1, Ordering::Release);
+                        }
+                        if focus != last_focus {
+                            last_focus = focus;
+                            obs.focus_gen.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        DesktopObserverState {
+            window_gen: AtomicU64::new(1),
+            focus_gen: AtomicU64::new(1),
+        }
+    })
+}
+
+/// Returns monotonic `(window_or_title_gen, focus_gen)` counters updated reactively
+/// whenever the foreground window, its title, or the focused control changes.
+pub fn desktop_epoch() -> (u64, u64) {
+    let obs = desktop_observer();
+    (
+        obs.window_gen.load(Ordering::Acquire),
+        obs.focus_gen.load(Ordering::Acquire),
+    )
 }
 
 #[cfg(test)]
@@ -1214,7 +1426,12 @@ mod tests {
 
     #[test]
     fn verify_live_target_catches_moved_and_destructive_mutation() {
-        let r = Rect { left: 10, top: 10, right: 90, bottom: 40 };
+        let r = Rect {
+            left: 10,
+            top: 10,
+            right: 90,
+            bottom: 40,
+        };
         assert!(matches!(
             verify_live_target("btn", "Save", r, "btn", "Save", r, true, false, false),
             TargetVerification::Matched { .. }
@@ -1223,7 +1440,12 @@ mod tests {
             verify_live_target("btn", "Save", r, "btn", "Delete All", r, true, false, false),
             TargetVerification::StaleTarget { reason } if reason.contains("destructive")
         ));
-        let far = Rect { left: 300, top: 300, right: 380, bottom: 330 };
+        let far = Rect {
+            left: 300,
+            top: 300,
+            right: 380,
+            bottom: 330,
+        };
         assert!(matches!(
             verify_live_target("btn", "Save", r, "btn", "Save", far, true, false, false),
             TargetVerification::StaleTarget { .. }

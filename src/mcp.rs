@@ -1,4 +1,4 @@
-//! Built-in JSON-RPC 2.0 MCP Server (`bungie-jump.exe --mcp`), modeled on `buadive-app/src/mcp.rs`.
+//! Built-in JSON-RPC 2.0 MCP Server (`bungie-jump.exe --mcp`).
 //! Exposes `desktop_observe`, `desktop_act`, `desktop_status`, and `desktop_stop` over stdio,
 //! enforcing `excluded_apps`, `verify_live_target`, and `approval_label` safety guards.
 
@@ -144,7 +144,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Settings) -> Value {
                     return text_result(format!("Blocked consequential MCP action pending human approval: {label}"), true);
                 }
             }
-            match execute_mcp_tool(tool, &targs, snap.as_ref()) {
+            match execute_mcp_tool(tool, &targs, snap.as_ref(),cfg.secondary_cursor) {
                 Ok(msg) => text_result(msg, false),
                 Err(e) => text_result(format!("Action failed: {e:#}"), true),
             }
@@ -153,7 +153,12 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Settings) -> Value {
     }
 }
 
-fn execute_mcp_tool(tool: &str, args: &Value, snap: Option<&crate::controls::UiSnapshot>) -> Result<String> {
+fn execute_mcp_tool(tool: &str, args: &Value, snap: Option<&crate::controls::UiSnapshot>,secondary:bool) -> Result<String> {
+    let mut target=crate::desktop::Target::default();
+    if secondary && matches!(tool,"scroll"|"click"|"toggle"){
+        target.observe();
+        anyhow::ensure!(snap.is_some_and(|s|s.window.hwnd==target.id && s.window.pid==target.pid && target.id!=0),"Target changed");
+    }
     match tool {
         "open_url" => {
             let url = args["url"].as_str().unwrap_or("");
@@ -167,7 +172,10 @@ fn execute_mcp_tool(tool: &str, args: &Value, snap: Option<&crate::controls::UiS
         "scroll" => {
             let dir = args["direction"].as_str().unwrap_or("down");
             let amt = args["amount"].as_i64().unwrap_or(5) as i32;
-            crate::desktop::mouse_scroll(dir, amt, None);
+            if secondary{
+                let (x,y)=crate::pointer::center(&target)?;
+                crate::pointer::scroll(&target,x,y,dir,amt)?;
+            }else{crate::desktop::mouse_scroll(dir,amt,None);}
             Ok(format!("Scrolled {dir}"))
         }
         "hotkey" => {
@@ -201,13 +209,15 @@ fn execute_mcp_tool(tool: &str, args: &Value, snap: Option<&crate::controls::UiS
                     };
                     if !res.used_pattern {
                         let (cx, cy) = res.center.unwrap_or_else(|| node.center());
-                        crate::desktop::mouse_click(cx, cy, args["right"] == true, args["double"] == true);
+                        if secondary{crate::pointer::click(&target,cx,cy,args["right"]==true,args["double"]==true)?;}
+                        else{crate::desktop::mouse_click(cx,cy,args["right"]==true,args["double"]==true);}
                     }
                     return Ok(res.message);
                 }
             }
             if let (Some(x), Some(y)) = (args["x"].as_i64(), args["y"].as_i64()) {
-                crate::desktop::mouse_click(x as i32, y as i32, args["right"] == true, args["double"] == true);
+                if secondary{crate::pointer::click(&target,i32::try_from(x)?,i32::try_from(y)?,args["right"]==true,args["double"]==true)?;}
+                else{crate::desktop::mouse_click(x as i32,y as i32,args["right"]==true,args["double"]==true);}
                 return Ok(format!("Clicked @({x},{y})"));
             }
             anyhow::bail!("Missing valid click target")

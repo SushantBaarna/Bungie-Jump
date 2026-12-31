@@ -29,7 +29,7 @@ pub enum AgendaChange {
     },
 }
 
-/// LIFO Task Stack for nested mid-task voice/text interruptions (modeled on BUADive's `agenda.rs`).
+/// LIFO Task Stack for nested mid-task voice/text interruptions.
 #[derive(Default, Clone, Debug)]
 pub struct TaskAgenda {
     pub active: Option<PausedTask>,

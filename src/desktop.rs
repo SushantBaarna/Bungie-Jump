@@ -173,6 +173,9 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, steps: usize) {
 }
 
 pub fn type_unicode_text(text: &str, press_enter: bool) {
+    let _ = send_text(text, press_enter);
+}
+pub fn send_text(text: &str, press_enter: bool) -> Result<()> {
     let mut inputs = Vec::with_capacity(text.len() * 2 + 2);
     for ch in text.encode_utf16() {
         if ch == '\r' as u16 {
@@ -209,10 +212,10 @@ pub fn type_unicode_text(text: &str, press_enter: bool) {
         push_vk(&mut inputs, 0x0D, true);
     }
     if !inputs.is_empty() {
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+        let n = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        ensure!(n as usize == inputs.len(), "Windows blocked keyboard input");
     }
+    Ok(())
 }
 
 fn push_vk(inputs: &mut Vec<INPUT>, vk: u16, up: bool) {
@@ -221,7 +224,11 @@ fn push_vk(inputs: &mut Vec<INPUT>, vk: u16, up: bool) {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk),
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             },
         },
@@ -294,7 +301,9 @@ pub fn send_hotkey_str(combo: &str) -> Result<()> {
 
 pub fn emergency_release_all_inputs() {
     let mut inputs = Vec::new();
-    for vk in [0x10u16, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+    for vk in [
+        0x10u16, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+    ] {
         push_vk(&mut inputs, vk, true);
     }
     inputs.push(INPUT {
@@ -386,9 +395,16 @@ impl Target {
             GetWindowThreadProcessId(self.id, &mut pid);
         }
         ensure!(pid != 0 && pid == self.pid, "Target closed or changed");
-        crate::controls::interact(self.id, "inspect", "")
+        crate::controls::interact(self.id, "inspect", "", None)
     }
 
+    pub fn is_foreground(&self) -> bool {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(self.id, &mut pid);
+            self.id != 0 && pid == self.pid && GetForegroundWindow() == self.id
+        }
+    }
     pub fn focus(&self) -> Result<()> {
         unsafe {
             let mut pid = 0;
@@ -410,17 +426,30 @@ impl Target {
     }
 }
 
-/// Tier 0 deterministic local fast-path match (modeled on `buadive-agent/src/local.rs`).
+/// Tier 0 deterministic local fast-path match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalFastMatch {
     pub tool: &'static str,
     pub args: Value,
     pub has_trailing_clause: bool,
+    pub follow_up: Option<String>,
+}
+
+impl LocalFastMatch {
+    fn simple(tool: &'static str, args: Value) -> Self {
+        Self {
+            tool,
+            args,
+            has_trailing_clause: false,
+            follow_up: None,
+        }
+    }
 }
 
 fn known_site(name: &str) -> Option<&'static str> {
     match name {
         "youtube" | "you tube" | "yt" => Some("https://www.youtube.com/"),
+        "spotify" => Some("https://open.spotify.com/"),
         "google docs" | "docs" | "google doc" => Some("https://docs.google.com/"),
         "google sheets" | "sheets" => Some("https://sheets.google.com/"),
         "google slides" | "slides" => Some("https://slides.google.com/"),
@@ -461,18 +490,14 @@ fn known_folder(name: &str) -> Option<String> {
     Some(home.join(sub).to_string_lossy().into_owned())
 }
 
-fn strip_fillers(raw: &str) -> String {
-    let norm = raw
-        .trim()
-        .trim_end_matches(['.', '!', '?', ','])
-        .to_ascii_lowercase()
-        .replace('’', "'");
+fn strip_fillers(raw: &str) -> &str {
+    let original = raw.trim().trim_end_matches(['.', '!', '?', ',']).trim();
+    let norm = original.to_ascii_lowercase();
     let mut rest = norm.as_str().trim();
     loop {
         let before = rest;
         for p in [
             "hey bungie",
-            "hey dive",
             "bungie jump",
             "bungie",
             "uh",
@@ -499,7 +524,48 @@ fn strip_fillers(raw: &str) -> String {
             break;
         }
     }
-    rest.to_string()
+    &original[original.len() - rest.len()..]
+}
+
+fn split_search(query: &str) -> (&str, Option<&str>) {
+    let mut quoted = false;
+    for (i, ch) in query.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if quoted || ch != ' ' {
+            continue;
+        }
+        let tail = &query[i..];
+        if let Some(rest) = tail
+            .strip_prefix(" and then ")
+            .or_else(|| tail.strip_prefix(" then "))
+            .or_else(|| tail.strip_prefix(" and "))
+        {
+            if [
+                "play ",
+                "watch ",
+                "click ",
+                "open ",
+                "select ",
+                "summarize ",
+                "summarise ",
+                "choose ",
+                "go to ",
+                "filter ",
+                "sort ",
+                "find ",
+                "show me ",
+            ]
+            .iter()
+            .any(|v| rest.starts_with(v))
+            {
+                return (query[..i].trim_end_matches([',', ' ']), Some(rest.trim()));
+            }
+        }
+    }
+    (query, None)
 }
 
 /// Tier 0 deterministic router (<15 ms, 0 LLM calls) supporting multi-clause partial launches!
@@ -508,7 +574,8 @@ pub fn route_local_fast(
     is_final: bool,
     snap: Option<&UiSnapshot>,
 ) -> Option<LocalFastMatch> {
-    let cmd = strip_fillers(raw_goal);
+    let original = strip_fillers(raw_goal);
+    let cmd = original.to_ascii_lowercase();
     if cmd.is_empty() {
         return None;
     }
@@ -516,46 +583,34 @@ pub fn route_local_fast(
     // 1. Self app controls
     match cmd.as_str() {
         "stop listening" | "mute mic" | "mute microphone" => {
-            return Some(LocalFastMatch {
-                tool: "app_control",
-                args: json!({"action": "stop_listening"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "app_control",
+                json!({"action": "stop_listening"}),
+            ))
         }
         "hide notch" | "hide the notch" => {
-            return Some(LocalFastMatch {
-                tool: "app_control",
-                args: json!({"action": "hide_notch"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "app_control",
+                json!({"action": "hide_notch"}),
+            ))
         }
         "show notch" | "show the notch" => {
-            return Some(LocalFastMatch {
-                tool: "app_control",
-                args: json!({"action": "show_notch"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "app_control",
+                json!({"action": "show_notch"}),
+            ))
         }
         "open bungie" | "open bungie jump" | "show bungie" | "show bungie jump" => {
-            return Some(LocalFastMatch {
-                tool: "app_control",
-                args: json!({"action": "open_window"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "app_control",
+                json!({"action": "open_window"}),
+            ))
         }
         "show numbers" | "display numbers" => {
-            return Some(LocalFastMatch {
-                tool: "show_numbers",
-                args: json!({}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("show_numbers", json!({})))
         }
         "hide numbers" | "clear numbers" | "clear annotations" | "clear highlights" => {
-            return Some(LocalFastMatch {
-                tool: "clear_annotations",
-                args: json!({}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("clear_annotations", json!({})))
         }
         _ => {}
     }
@@ -568,11 +623,10 @@ pub fn route_local_fast(
         .or_else(|| cmd.strip_prefix("select number "))
     {
         if let Ok(num) = rest.trim().parse::<usize>() {
-            return Some(LocalFastMatch {
-                tool: "click_number",
-                args: json!({"number": num}),
-                has_trailing_clause: false,
-            });
+            return Some(LocalFastMatch::simple(
+                "click_number",
+                json!({"number": num}),
+            ));
         }
     }
 
@@ -588,11 +642,10 @@ pub fn route_local_fast(
             .trim_matches(['"', '\'', ' ']);
         if q.len() >= 2 {
             if let Some(node) = snap.and_then(|s| s.find_node(None, Some(q))) {
-                return Some(LocalFastMatch {
-                    tool: "annotate_screen",
-                    args: json!({"id": node.id, "label": node.name}),
-                    has_trailing_clause: false,
-                });
+                return Some(LocalFastMatch::simple(
+                    "annotate_screen",
+                    json!({"id": node.id, "label": node.name}),
+                ));
             }
         }
     }
@@ -600,101 +653,73 @@ pub fn route_local_fast(
     // 4. Instant scrolling & repeat scrolling
     match cmd.as_str() {
         "scroll down" | "more down" | "go down" => {
-            return Some(LocalFastMatch {
-                tool: "scroll",
-                args: json!({"direction": "down", "amount": 5}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "scroll",
+                json!({"direction": "down", "amount": 5}),
+            ))
         }
         "scroll up" | "more up" | "go up" => {
-            return Some(LocalFastMatch {
-                tool: "scroll",
-                args: json!({"direction": "up", "amount": 5}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "scroll",
+                json!({"direction": "up", "amount": 5}),
+            ))
         }
         "scroll left" => {
-            return Some(LocalFastMatch {
-                tool: "scroll",
-                args: json!({"direction": "left", "amount": 5}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "scroll",
+                json!({"direction": "left", "amount": 5}),
+            ))
         }
         "scroll right" => {
-            return Some(LocalFastMatch {
-                tool: "scroll",
-                args: json!({"direction": "right", "amount": 5}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "scroll",
+                json!({"direction": "right", "amount": 5}),
+            ))
         }
         "go back" | "previous page" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "alt+left"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "alt+left"})))
         }
         "go forward" | "next page" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "alt+right"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "alt+right"})))
         }
         "close tab" | "close this tab" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+w"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "ctrl+w"})))
         }
         "new tab" | "open new tab" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+t"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "ctrl+t"})))
         }
         "next tab" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+tab"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "ctrl+tab"})))
         }
         "previous tab" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+shift+tab"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "hotkey",
+                json!({"keys": "ctrl+shift+tab"}),
+            ))
         }
         "zoom in" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+plus"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "ctrl+plus"})))
         }
         "zoom out" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+minus"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple(
+                "hotkey",
+                json!({"keys": "ctrl+minus"}),
+            ))
         }
         "refresh" | "reload" | "reload page" => {
-            return Some(LocalFastMatch {
-                tool: "hotkey",
-                args: json!({"keys": "ctrl+r"}),
-                has_trailing_clause: false,
-            })
+            return Some(LocalFastMatch::simple("hotkey", json!({"keys": "ctrl+r"})))
         }
         _ => {}
     }
 
     // 5. Switch to open tab or window ("switch to github", "go back to notepad")
-    for prefix in ["switch to ", "switch back to ", "go back to ", "return to ", "focus "] {
+    for prefix in [
+        "switch to ",
+        "switch back to ",
+        "go back to ",
+        "return to ",
+        "focus ",
+    ] {
         if let Some(target) = cmd.strip_prefix(prefix) {
             if !target.contains(" and ") && !target.contains(" then ") && target.len() >= 2 {
                 if let Some(tab) = snap.and_then(|s| {
@@ -702,18 +727,91 @@ pub fn route_local_fast(
                         .iter()
                         .find(|t| t.title.to_ascii_lowercase().contains(target))
                 }) {
-                    return Some(LocalFastMatch {
-                        tool: "switch_tab",
-                        args: json!({"target": tab.title, "id": tab.id}),
-                        has_trailing_clause: false,
-                    });
+                    return Some(LocalFastMatch::simple(
+                        "switch_tab",
+                        json!({"target": tab.title, "id": tab.id}),
+                    ));
                 }
-                return Some(LocalFastMatch {
-                    tool: "focus_window",
-                    args: json!({"query": target}),
-                    has_trailing_clause: false,
-                });
+                return Some(LocalFastMatch::simple(
+                    "focus_window",
+                    json!({"query": target}),
+                ));
             }
+        }
+    }
+
+    if is_final {
+        // Exact UIA targets only. Never guess between duplicate labels.
+        if let Some(name) = cmd
+            .strip_prefix("click on ")
+            .or_else(|| cmd.strip_prefix("click "))
+        {
+            let mut hits = snap?.nodes.iter().filter(|n| {
+                n.is_interactive()
+                    && n.is_enabled
+                    && !n.is_protected
+                    && n.name.eq_ignore_ascii_case(name)
+            });
+            let hit = hits.next()?;
+            if hits.next().is_none() {
+                return Some(LocalFastMatch::simple(
+                    "click",
+                    json!({"id":hit.id,"name":hit.name}),
+                ));
+            }
+        }
+
+        // Playback-specific search routes (YouTube & Spotify) preserving planner follow-up
+        let playback_yt = cmd
+            .strip_prefix("play ")
+            .or_else(|| cmd.strip_prefix("watch "))
+            .and_then(|s| s.strip_suffix(" on youtube"))
+            .map(|q| {
+                let end = original.len() - " on youtube".len();
+                &original[end - q.len()..end]
+            })
+            .or_else(|| {
+                cmd.strip_prefix("open youtube and play ")
+                    .or_else(|| cmd.strip_prefix("open youtube and watch "))
+                    .map(|q| &original[original.len() - q.len()..])
+            })
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        if let Some(query) = playback_yt {
+            let encoded: String = byte_serialize(query.as_bytes()).collect();
+            return Some(LocalFastMatch {
+                tool: "open_url",
+                args: json!({"url": format!("https://www.youtube.com/results?search_query={encoded}")}),
+                has_trailing_clause: true,
+                follow_up: Some(format!(
+                    "YouTube search results for \"{query}\" are already open. Click the matching video result and verify playback (e.g. Pause button or watch page title). Do NOT re-search."
+                )),
+            });
+        }
+
+        let playback_spotify = cmd
+            .strip_prefix("play ")
+            .and_then(|s| s.strip_suffix(" on spotify"))
+            .map(|q| {
+                let end = original.len() - " on spotify".len();
+                &original[end - q.len()..end]
+            })
+            .or_else(|| {
+                cmd.strip_prefix("open spotify and play ")
+                    .map(|q| &original[original.len() - q.len()..])
+            })
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        if let Some(query) = playback_spotify {
+            let encoded: String = byte_serialize(query.as_bytes()).collect();
+            return Some(LocalFastMatch {
+                tool: "open_url",
+                args: json!({"url": format!("https://open.spotify.com/search/{encoded}")}),
+                has_trailing_clause: true,
+                follow_up: Some(format!(
+                    "Spotify search results for \"{query}\" are already open. Start playback on the requested track and verify playback. Do NOT re-search."
+                )),
+            });
         }
     }
 
@@ -732,17 +830,31 @@ pub fn route_local_fast(
                 "search youtube for ",
                 "https://www.youtube.com/results?search_query=",
             ),
+            (
+                "youtube search for ",
+                "https://www.youtube.com/results?search_query=",
+            ),
+            ("search spotify for ", "https://open.spotify.com/search/"),
             ("search google for ", "https://www.google.com/search?q="),
             ("google ", "https://www.google.com/search?q="),
         ] {
             if let Some(q) = cmd.strip_prefix(prefix) {
+                let start = cmd.len() - q.trim_start().len();
                 let q = q.trim();
-                if !q.is_empty() && !q.contains(" then ") {
-                    let encoded: String = byte_serialize(q.as_bytes()).collect();
+                let (q, follow_clause) = split_search(q);
+                if !q.is_empty() {
+                    let q_orig = &original[start..start + q.len()];
+                    let encoded: String = byte_serialize(q_orig.as_bytes()).collect();
+                    let follow_up = follow_clause.map(|tail| {
+                        format!(
+                            "Search results for \"{q_orig}\" are already open. Complete the remaining step: \"{tail}\" and verify the outcome. Do NOT repeat the search."
+                        )
+                    });
                     return Some(LocalFastMatch {
                         tool: "open_url",
                         args: json!({"url": format!("{url}{encoded}")}),
-                        has_trailing_clause: false,
+                        has_trailing_clause: follow_up.is_some(),
+                        follow_up,
                     });
                 }
             }
@@ -771,12 +883,16 @@ pub fn route_local_fast(
             .unwrap_or(head)
             .trim();
         let has_trailing = !is_final || !tail.is_empty();
+        let follow_up = (!tail.is_empty() && tail != "and").then(|| {
+            format!("Opened \"{target}\". Complete the remaining step: \"{tail}\".")
+        });
 
         if let Some(folder) = known_folder(target) {
             return Some(LocalFastMatch {
                 tool: "open_path",
                 args: json!({"path": folder}),
                 has_trailing_clause: has_trailing,
+                follow_up,
             });
         }
         if let Some(url) = known_site(target) {
@@ -784,16 +900,26 @@ pub fn route_local_fast(
                 tool: "open_url",
                 args: json!({"url": url}),
                 has_trailing_clause: has_trailing,
+                follow_up,
             });
         }
         if matches!(
             target,
-            "calculator" | "calc" | "notepad" | "note pad" | "paint" | "ms paint" | "explorer" | "file explorer" | "files"
+            "calculator"
+                | "calc"
+                | "notepad"
+                | "note pad"
+                | "paint"
+                | "ms paint"
+                | "explorer"
+                | "file explorer"
+                | "files"
         ) {
             return Some(LocalFastMatch {
                 tool: "open_app",
                 args: json!({"app": target}),
                 has_trailing_clause: has_trailing,
+                follow_up,
             });
         }
         if let Some((label, _)) = crate::controls::shortcut(target) {
@@ -801,6 +927,7 @@ pub fn route_local_fast(
                 tool: "open_app",
                 args: json!({"app": label}),
                 has_trailing_clause: has_trailing,
+                follow_up,
             });
         }
     }
@@ -831,7 +958,6 @@ pub fn parse(text: &str) -> Option<Action> {
     let mut command = low.as_str();
     for prefix in [
         "hey bungie ",
-        "hey dive ",
         "could you ",
         "can you ",
         "please ",
@@ -968,6 +1094,7 @@ impl Action {
         }
     }
 
+    #[cfg(test)]
     pub fn automatic(&self) -> bool {
         match self {
             Self::Control("list", _) => true,
@@ -995,7 +1122,7 @@ impl Action {
         }
     }
 
-    pub fn execute(&self, target: &Target) -> Result<String> {
+    pub fn execute(&self, target: &Target, secondary: bool) -> Result<String> {
         match self {
             Self::Shortcut(label, path) => {
                 ensure!(
@@ -1010,7 +1137,12 @@ impl Action {
             }
             Self::Control(verb, query) => {
                 target.focus()?;
-                return crate::controls::interact(target.id, verb, query);
+                return crate::controls::interact(
+                    target.id,
+                    verb,
+                    query,
+                    secondary.then_some(target),
+                );
             }
             Self::App(app) => {
                 let _ = launch_app(app)?;
@@ -1021,7 +1153,13 @@ impl Action {
             }
             Self::Wheel(n) => {
                 target.focus()?;
-                mouse_scroll(if *n > 0 { "up" } else { "down" }, 4, None);
+                let dir = if *n > 0 { "up" } else { "down" };
+                if secondary {
+                    let (x, y) = crate::pointer::center(target)?;
+                    crate::pointer::scroll(target, x, y, dir, 4)?;
+                } else {
+                    mouse_scroll(dir, 4, None);
+                }
             }
             Self::Keys(keys) => {
                 target.focus()?;
@@ -1050,8 +1188,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn follow_up_is_not_part_of_query() {
+        let route = |s| route_local_fast(s, true, None).unwrap();
+        let yt = route("Open YouTube and search for Rust tutorials and play the first one.");
+        assert!(yt.has_trailing_clause);
+        assert!(yt.args["url"].as_str().unwrap().ends_with("Rust+tutorials"));
+        assert!(yt.follow_up.as_deref().unwrap().contains("play the first one"));
+        assert!(!route("Search YouTube for Rust and C++").has_trailing_clause);
+        assert!(!route("Search YouTube for \"learn and play games\"").has_trailing_clause);
+        let play_yt = route("Play rust tutorials on youtube");
+        assert!(play_yt.has_trailing_clause);
+        assert!(play_yt.follow_up.as_deref().unwrap().contains("verify playback"));
+        let play_sp = route("Play lo-fi beats on Spotify");
+        assert!(play_sp.has_trailing_clause);
+        assert!(play_sp.args["url"]
+            .as_str()
+            .unwrap()
+            .contains("open.spotify.com/search/lo-fi"));
+    }
+    #[test]
     fn spoken_words_urls_and_tier0_fast_router() {
-        assert_eq!(parse("Please open note pad."), Some(Action::App("notepad.exe")));
+        assert_eq!(
+            parse("Please open note pad."),
+            Some(Action::App("notepad.exe"))
+        );
         assert_eq!(
             parse("Open YouTube and search for C++"),
             Some(Action::Site(
@@ -1059,7 +1219,9 @@ mod tests {
             ))
         );
         assert_eq!(parse("Open PowerShell"), None);
-        assert!(parse("Could you please open Calculator?").unwrap().automatic());
+        assert!(parse("Could you please open Calculator?")
+            .unwrap()
+            .automatic());
         assert!(parse("Show controls").unwrap().automatic());
         assert!(!parse("Click Send").unwrap().automatic());
         assert!(!parse("Type hello").unwrap().automatic());

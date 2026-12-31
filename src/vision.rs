@@ -88,7 +88,7 @@ impl SomCandidate {
     }
 }
 
-/// Pure-Rust 96x54 luma + Sobel-edge frame (~10 KB) matching BUADive's `cv_watch.rs`.
+/// Pure-Rust 96x54 luma + Sobel-edge frame (~10 KB).
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct LumaFrame {
@@ -249,6 +249,12 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+pub fn virtual_screen_rect()->Rect{
+    unsafe{
+        let left=GetSystemMetrics(76);let top=GetSystemMetrics(77);
+        Rect{left,top,right:left+GetSystemMetrics(78).max(1),bottom:top+GetSystemMetrics(79).max(1)}
+    }
+}
 pub fn primary_screen_rect() -> Rect {
     unsafe {
         let w = GetSystemMetrics(0).max(1);

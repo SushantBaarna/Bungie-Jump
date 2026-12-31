@@ -29,10 +29,14 @@ pub struct Settings {
     pub threshold: f32,
     pub silence: f32,
     pub gain: f32,
+    pub accuracy: bool,
+    pub secondary_cursor: bool,
     pub preview: bool,
-    pub cohere: bool,
+    pub voice_model: String,
+    pub context_correction: bool,
+    pub vocabulary: String,
     pub hands_free: bool,
-    /// BUA Dive parity toggles (all persisted locally; API keys are NEVER written to disk).
+    /// Agent and safety toggles (all persisted locally; API keys are NEVER written to disk).
     pub autopilot: bool,
     pub three_word_steering: bool,
     pub show_notch: bool,
@@ -50,8 +54,10 @@ impl Default for Settings {
         Self {
             microphone: String::new(),
             threshold: 0.43,
-            silence: 0.62,
+            silence: 0.85,
             gain: 1.0,
+            accuracy: true,
+            secondary_cursor: true,
             preview: true,
             hands_free: true,
             autopilot: true,
@@ -64,7 +70,14 @@ impl Default for Settings {
             confirm_consequential: true,
             excluded_apps: crate::gate::default_excluded_apps(),
             aliases: Default::default(),
-            cohere: crate::cohere::installed(),
+            voice_model: if crate::cohere::installed() {
+                "Cohere2Nano"
+            } else {
+                "base"
+            }
+            .into(),
+            context_correction: true,
+            vocabulary: String::new(),
         }
     }
 }
@@ -104,11 +117,27 @@ impl Settings {
         };
         cfg.microphone = v["microphone"].as_str().unwrap_or("").into();
         cfg.threshold = (v["threshold"].as_f64().unwrap_or(0.43) as f32).clamp(0.20, 0.85);
-        cfg.silence = (v["silence"].as_f64().unwrap_or(0.62) as f32).clamp(0.3, 1.6);
+        cfg.silence = (v["silence"].as_f64().unwrap_or(0.85) as f32).clamp(0.3, 1.6);
         cfg.gain = (v["gain"].as_f64().unwrap_or(1.0) as f32).clamp(0.5, 4.0);
         cfg.aliases = serde_json::from_value(v["aliases"].clone()).unwrap_or_default();
         cfg.hands_free = v["hands_free"].as_bool().unwrap_or(true);
-        cfg.cohere = cfg.cohere && v["cohere"].as_bool().unwrap_or(true);
+        cfg.vocabulary = v["vocabulary"].as_str().unwrap_or_default().to_owned();
+        cfg.context_correction = v["context_correction"].as_bool().unwrap_or(true);
+        if let Some(m) = v["voice_model"].as_str() {
+            cfg.voice_model = m.into();
+        } else if v["cohere"] == false {
+            cfg.voice_model = "base".into();
+        }
+        if cfg.voice_model != "base"
+            && !(crate::cohere::runtime()
+                && crate::packs::find(&cfg.voice_model)
+                    .and_then(|p| p.path())
+                    .is_some())
+        {
+            cfg.voice_model = "base".into();
+        }
+        cfg.accuracy = v["accuracy"].as_bool().unwrap_or(true);
+        cfg.secondary_cursor = v["secondary_cursor"].as_bool().unwrap_or(true);
         cfg.preview = v["preview"].as_bool().unwrap_or(true);
         cfg.autopilot = v["autopilot"].as_bool().unwrap_or(true);
         cfg.three_word_steering = v["three_word_steering"].as_bool().unwrap_or(true);
@@ -132,11 +161,15 @@ impl Settings {
         let settings = serde_json::json!({
             "aliases": self.aliases,
             "hands_free": self.hands_free,
-            "cohere": self.cohere,
+            "voice_model": self.voice_model,
+            "vocabulary":self.vocabulary,
+            "context_correction":self.context_correction,
             "microphone": self.microphone,
             "threshold": self.threshold,
             "silence": self.silence,
             "gain": self.gain,
+            "accuracy":self.accuracy,
+            "secondary_cursor":self.secondary_cursor,
             "preview": self.preview,
             "autopilot": self.autopilot,
             "three_word_steering": self.three_word_steering,
@@ -158,7 +191,7 @@ pub enum Event {
     Meter(f32, bool, bool),
     Preview(String),
     Steer(SteerDecision),
-    Final(String, u128),
+    Final(String, Option<String>, u128, bool),
     Error(String),
     Closed,
 }
@@ -179,6 +212,7 @@ enum Decoder {
 
 struct Engine {
     asr: Decoder,
+    check: Option<Decoder>,
     vad: VoiceActivityDetector,
 }
 
@@ -199,26 +233,20 @@ impl Engine {
                 OfflineRecognizer::create(&config).context("Moonshine model could not load")?,
             ))
         };
-        let asr = if cfg.cohere {
-            match crate::cohere::Cohere::open() {
-                Ok(c) => Decoder::Cohere(c),
-                Err(e) => {
-                    eprintln!("Cohere unavailable: {e:#}. Using Moonshine.");
-                    moon()?
-                }
-            }
-        } else {
+        let asr = if cfg.voice_model == "base" {
             moon()?
+        } else {
+            let spec = crate::packs::find(&cfg.voice_model)
+                .context("Select a valid speech model in Voice & Safety")?;
+            Decoder::Cohere(crate::cohere::Cohere::open(spec).with_context(|| {
+                format!(
+                    "Cannot load {}. Select Moonshine Base or install the model in Voice & Safety.",
+                    spec.label
+                )
+            })?)
         };
         let mut vc = VadModelConfig::default();
-        let local_vad = crate::cohere::pack().join("silero_vad.onnx");
-        vc.silero_vad.model = Some(asset(
-            if matches!(asr, Decoder::Cohere(_)) && local_vad.is_file() {
-                local_vad
-            } else {
-                models().join("silero_vad.onnx")
-            },
-        )?);
+        vc.silero_vad.model = Some(asset(models().join("silero_vad.onnx"))?);
         vc.silero_vad.threshold = cfg.threshold;
         vc.silero_vad.window_size = FRAME as i32;
         vc.silero_vad.min_silence_duration = cfg.silence;
@@ -230,18 +258,71 @@ impl Engine {
         let vad =
             VoiceActivityDetector::create(&vc, 40.0).context("Silero model could not load")?;
 
-        Ok(Self { asr, vad })
+        let check = if cfg.accuracy {
+            match &asr {
+                Decoder::Cohere(c)
+                    if matches!(
+                        c.model.id,
+                        "Cohere2Nano" | "Cohere2Q6" | "Cohere2Q8" | "Moonshine"
+                    ) =>
+                {
+                    moon().ok()
+                }
+                Decoder::Moon(_) if crate::cohere::installed() => {
+                    crate::cohere::Cohere::open(&crate::packs::PACKS[0])
+                        .ok()
+                        .map(Decoder::Cohere)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(Self { asr, vad, check })
     }
 
     fn name(&self) -> &'static str {
-        match self.asr {
+        match &self.asr {
             Decoder::Moon(_) => "Moonshine Base",
-            Decoder::Cohere(_) => "Cohere Transcribe 2 Nano",
+            Decoder::Cohere(c) => c.model.label,
         }
     }
 
     fn decode(&mut self, data: &[f32]) -> Result<String> {
-        let asr = match &mut self.asr {
+        if let Some(quick) = &mut self.check {
+            if matches!(&self.asr,Decoder::Cohere(c) if c.model.size_bytes()>1_000_000_000) {
+                return quick.decode(data);
+            }
+        }
+        self.asr.decode(data)
+    }
+    fn final_text(&mut self, data: &[f32]) -> Result<(String, Option<String>)> {
+        let cleaned = level_voice(data);
+        let main = self.asr.decode(&cleaned);
+        let alternate = self
+            .check
+            .as_mut()
+            .and_then(|d| d.decode(&cleaned).ok())
+            .filter(|s| !s.trim().is_empty());
+        match main {
+            Ok(s) if !s.trim().is_empty() => Ok((s, alternate)),
+            Ok(_) => Ok((alternate.unwrap_or_default(), None)),
+            Err(e) => alternate.map(|a| (a, None)).ok_or(e),
+        }
+    }
+}
+fn level_voice(data: &[f32]) -> Vec<f32> {
+    let peak = data.iter().fold(0f32, |p, x| p.max(x.abs()));
+    let gain = if peak > 0.002 {
+        (0.55 / peak).clamp(1., 4.)
+    } else {
+        1.
+    };
+    data.iter().map(|x| x * gain).collect()
+}
+impl Decoder {
+    fn decode(&mut self, data: &[f32]) -> Result<String> {
+        let asr = match self {
             Decoder::Moon(r) => r,
             Decoder::Cohere(c) => return c.decode(data),
         };
@@ -255,9 +336,12 @@ impl Engine {
     }
 }
 
-pub fn smoke(wav: Option<&str>, prefer_cohere: bool) -> Result<()> {
+pub fn smoke(wav: Option<&str>, model: Option<&str>, compare: bool) -> Result<()> {
     let mut engine = Engine::load(&Settings {
-        cohere: prefer_cohere && crate::cohere::installed(),
+        accuracy: compare,
+        voice_model: model
+            .map(str::to_owned)
+            .unwrap_or_else(|| Settings::load().voice_model),
         ..Default::default()
     })?;
     println!("Engine: {}", engine.name());
@@ -275,7 +359,11 @@ pub fn smoke(wav: Option<&str>, prefer_cohere: bool) -> Result<()> {
     for frame in pcm.chunks(FRAME) {
         engine.vad.accept_waveform(frame);
         while let Some(part) = engine.vad.front() {
-            let text = engine.decode(part.samples())?;
+            let (text, other) = engine.final_text(part.samples())?;
+            if compare {
+                let other = other.context("Second decoder unavailable")?;
+                println!("Alternative: {other} (agree={})", agree(&text, &other));
+            }
             words += text.split_whitespace().count();
             println!("{text}");
             engine.vad.pop();
@@ -283,7 +371,11 @@ pub fn smoke(wav: Option<&str>, prefer_cohere: bool) -> Result<()> {
     }
     engine.vad.flush();
     while let Some(part) = engine.vad.front() {
-        let text = engine.decode(part.samples())?;
+        let (text, other) = engine.final_text(part.samples())?;
+        if compare {
+            let other = other.context("Second decoder unavailable")?;
+            println!("Alternative: {other} (agree={})", agree(&text, &other));
+        }
         words += text.split_whitespace().count();
         println!("{text}");
         engine.vad.pop();
@@ -300,7 +392,11 @@ pub fn listen(cfg: Settings, stop: Arc<AtomicBool>, tx: &Sender<Event>) -> Resul
     let capture = audio::open(&cfg.microphone)?;
     tx.send(Event::Ready(format!(
         "{} | {}",
-        engine.name(),
+        if engine.check.is_some() {
+            format!("{} + second opinion", engine.name())
+        } else {
+            engine.name().into()
+        },
         capture.description
     )))?;
     let mut steerer = IncrementalWordSteerer::new(3);
@@ -363,15 +459,19 @@ pub fn listen(cfg: Settings, stop: Arc<AtomicBool>, tx: &Sender<Event>) -> Resul
                 engine.vad.pop();
                 onset = None;
                 let began = Instant::now();
-                let text = engine.decode(&pcm)?;
+                let (text, alt) = engine.final_text(&pcm)?;
                 if !text.is_empty() {
-                    let corrected = cfg.correct(&text);
-                    let dec = steerer.finalize(&corrected);
-                    let _ = tx.send(Event::Steer(dec));
-                    tx.send(Event::Final(text, began.elapsed().as_millis()))?;
-                } else {
-                    steerer.reset();
+                    if !cfg.accuracy && !stop.load(Ordering::Acquire) {
+                        let _ = tx.send(Event::Steer(steerer.finalize(&cfg.correct(&text))));
+                    }
+                    tx.send(Event::Final(
+                        text,
+                        alt,
+                        began.elapsed().as_millis(),
+                        cfg.accuracy && !stop.load(Ordering::Acquire),
+                    ))?;
                 }
+                steerer.reset();
             }
 
             // Live mid-utterance preview & 3-word steering (~450ms cadence!)
@@ -380,7 +480,9 @@ pub fn listen(cfg: Settings, stop: Arc<AtomicBool>, tx: &Sender<Event>) -> Resul
                     last_preview = seen;
                     seen.saturating_sub(RATE / 2)
                 });
-                if seen - last_preview >= RATE * 45 / 100 && seen - begin < 12 * RATE {
+                if seen - last_preview >= RATE * (if cfg.accuracy { 75 } else { 45 }) / 100
+                    && seen - begin < 12 * RATE
+                {
                     last_preview = seen;
                     let clip: Vec<_> = history
                         .range(begin.saturating_sub(offset)..)
@@ -389,7 +491,11 @@ pub fn listen(cfg: Settings, stop: Arc<AtomicBool>, tx: &Sender<Event>) -> Resul
                     let text = engine.decode(&clip)?;
                     if !text.is_empty() {
                         let _ = tx.send(Event::Preview(text.clone()));
-                        if cfg.three_word_steering {
+                        if cfg.three_word_steering
+                            && (!cfg.accuracy
+                                || crate::steer::classify_speech_signal(&text)
+                                    == crate::steer::SteerSignal::Stop)
+                        {
                             let dec = steerer.on_partial(&text, false);
                             if !matches!(dec, SteerDecision::None) {
                                 let _ = tx.send(Event::Steer(dec));
@@ -413,11 +519,42 @@ pub fn listen(cfg: Settings, stop: Arc<AtomicBool>, tx: &Sender<Event>) -> Resul
     engine.vad.flush();
     while let Some(part) = engine.vad.front() {
         let began = Instant::now();
-        let text = engine.decode(part.samples())?;
+        let (text, alt) = engine.final_text(part.samples())?;
         engine.vad.pop();
         if !text.is_empty() {
-            tx.send(Event::Final(text, began.elapsed().as_millis()))?;
+            tx.send(Event::Final(text, alt, began.elapsed().as_millis(), false))?;
         }
     }
     Ok(())
+}
+
+pub fn agree(a: &str, b: &str) -> bool {
+    let normalize = |s: &str| {
+        Settings::phrase(s)
+            .split_whitespace()
+            .map(|t| t.trim_end_matches(','))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if a.to_ascii_lowercase().starts_with("type ") || b.to_ascii_lowercase().starts_with("type ") {
+        return a == b;
+    }
+    normalize(a) == normalize(b)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn agreement_preserves_meaning() {
+        assert!(agree("Open YouTube.", "open youtube"));
+        assert!(!agree("Click Save", "Click Send"));
+        assert!(!agree("Type hello.", "Type hello"));
+        assert!(!agree("Open file 13", "Open file 30"));
+    }
+    #[test]
+    fn quiet_audio_has_bounded_gain() {
+        assert_eq!(level_voice(&[0.01, -0.01]), [0.04, -0.04]);
+        assert_eq!(level_voice(&[0., 0.]), [0., 0.]);
+        assert_eq!(level_voice(&[0.95, -0.7]), [0.95, -0.7]);
+    }
 }

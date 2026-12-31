@@ -199,6 +199,7 @@ dependencies = [
  "image",
  "libloading",
  "serde_json",
+ "sha2",
  "sherpa-onnx",
  "ureq",
  "url",

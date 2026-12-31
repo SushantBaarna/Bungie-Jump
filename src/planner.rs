@@ -9,13 +9,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct WarmSession {
-    exe: String,
+use std::sync::atomic::{AtomicU64, Ordering};
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct WarmSession {
+    generation: u64,
+    pub(crate) exe: String,
     child: Child,
     rx: mpsc::Receiver<String>,
-    seq: u64,
-    session_id: String,
-    turns_in_session: usize,
+    pub(crate) seq: u64,
+    pub(crate) session_id: String,
+    pub(crate) turns_in_session: usize,
 }
 
 impl Drop for WarmSession {
@@ -26,7 +30,7 @@ impl Drop for WarmSession {
 }
 
 impl WarmSession {
-    fn spawn(exe: &str, args: &[&str]) -> Result<Self> {
+    pub(crate) fn spawn_io(exe: &str, args: &[&str]) -> Result<Self> {
         let cwd = std::env::temp_dir().join("BungieJump-planner");
         std::fs::create_dir_all(&cwd)?;
         let mut child = Command::new(exe)
@@ -47,14 +51,18 @@ impl WarmSession {
                 }
             }
         });
-        let mut sess = Self {
+        Ok(Self {
+            generation: GENERATION.load(Ordering::Acquire),
             exe: exe.to_string(),
             child,
             rx,
             seq: 0,
             session_id: String::new(),
             turns_in_session: 0,
-        };
+        })
+    }
+    fn spawn(exe: &str, args: &[&str]) -> Result<Self> {
+        let mut sess = Self::spawn_io(exe, args)?;
         let mut dummy = String::new();
         sess.call(
             "initialize",
@@ -78,8 +86,8 @@ impl WarmSession {
         Ok(sess)
     }
 
-    fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    pub(crate) fn is_alive(&mut self) -> bool {
+        self.current() && matches!(self.child.try_wait(), Ok(None))
     }
 
     fn new_session(&mut self) -> Result<()> {
@@ -99,7 +107,27 @@ impl WarmSession {
         Ok(())
     }
 
-    fn send(&mut self, v: Value) -> Result<()> {
+    fn current(&self) -> bool {
+        self.generation == GENERATION.load(Ordering::Acquire)
+    }
+    pub(crate) fn next_json(&mut self, until: Instant) -> Result<Value> {
+        loop {
+            ensure!(self.current(), "CLI request cancelled");
+            let rem = until.saturating_duration_since(Instant::now());
+            ensure!(!rem.is_zero(), "{} timed out. Check sign-in.", self.exe);
+            match self.rx.recv_timeout(rem.min(Duration::from_millis(100))) {
+                Ok(line) => {
+                    if let Ok(v) = serde_json::from_str(&line) {
+                        return Ok(v);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => bail!("{} closed. Check CLI version and login.", self.exe),
+            }
+        }
+    }
+    pub(crate) fn send(&mut self, v: Value) -> Result<()> {
+        ensure!(self.current(), "CLI request cancelled");
         let stdin = self.child.stdin.as_mut().context("ACP stdin closed")?;
         writeln!(stdin, "{v}")?;
         stdin.flush()?;
@@ -118,15 +146,7 @@ impl WarmSession {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            ensure!(!rem.is_zero(), "ACP {method} timed out");
-            let line = self
-                .rx
-                .recv_timeout(rem)
-                .with_context(|| format!("No reply to {method}. Check CLI login."))?;
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
+            let v = self.next_json(deadline)?;
             if let Some(op) = v["method"].as_str() {
                 if !v["id"].is_null() {
                     if op == "session/request_permission" {
@@ -149,11 +169,11 @@ impl WarmSession {
                     let chunk = v["params"]["update"]["content"]["text"]
                         .as_str()
                         .unwrap_or("");
-                    if kind == "agent_thought_chunk" {
+                    if kind == "agent_message_chunk" {
                         if let Some(cb) = on_thought.as_deref_mut() {
                             cb(chunk);
                         }
-                    } else if kind == "agent_message_chunk" {
+
                         text.push_str(chunk);
                         ensure!(text.len() < 32_768, "Plan exceeded safety response limit");
                     }
@@ -192,7 +212,11 @@ fn pool() -> &'static Mutex<Option<WarmSession>> {
 
 /// Drops any warm ACP child process (e.g. on provider switch or hard Stop).
 pub fn reset_warm() {
-    if let Ok(mut guard) = pool().lock() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut guard) = crate::cli::SESSION.try_lock() {
+        guard.take();
+    }
+    if let Ok(mut guard) = pool().try_lock() {
         guard.take();
     }
 }
@@ -206,7 +230,9 @@ pub fn ask_warm<'a, 'b>(
     force_new_session: bool,
     mut on_thought: Option<&'a mut (dyn FnMut(&str) + 'b)>,
 ) -> Result<String> {
-    let mut guard = pool().lock().map_err(|_| anyhow::anyhow!("ACP lock poisoned"))?;
+    let mut guard = pool()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ACP lock poisoned"))?;
     let need_spawn = match guard.as_mut() {
         Some(s) => s.exe != exe || !s.is_alive(),
         None => true,
@@ -227,6 +253,10 @@ pub fn ask_warm<'a, 'b>(
     };
     match res {
         Ok(out) => Ok(out),
+        Err(e) if !guard.as_ref().unwrap().current() => {
+            guard.take();
+            Err(e)
+        }
         Err(_) => {
             // One clean reconnect retry if the warm CLI died between turns
             *guard = Some(WarmSession::spawn(exe, args)?);
@@ -237,5 +267,11 @@ pub fn ask_warm<'a, 'b>(
 
 #[allow(dead_code)]
 pub fn ask(prompt: &str) -> Result<String> {
-    ask_warm("agy.exe", &["acp", "--stdio", "--sandbox"], prompt, false, None)
+    ask_warm(
+        "agy.exe",
+        &["acp", "--stdio", "--sandbox"],
+        prompt,
+        false,
+        None,
+    )
 }
